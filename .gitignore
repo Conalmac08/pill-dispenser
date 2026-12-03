@@ -1,0 +1,5 @@
+# Per-Pi data: schedule, history, calibration, logs. Never put this on GitHub.
+data/
+__pycache__/
+*.pyc
+*.zip
