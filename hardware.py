@@ -5,15 +5,13 @@ How one dose works (one pill from one compartment):
   1. The NEMA 17 stepper (through the A4988 and the 10 -> 22 -> 180 gear train,
      18:1) turns the carousel the short way round until that compartment's pod
      sits over the dispense station.
-  2. The MG90S servo's flat blade is now in the slot under that pod's metering
-     disc. The servo turns 180 deg (0 -> 180, next time 180 -> 0). One pocket
-     passes over the drop hole and its pill falls down the chute, while the
-     other pocket refills under the pile.
-  3. The blade ends lined up with the carousel's direction of travel again, so
-     the carousel can move on. The carousel NEVER moves unless the servo is
-     parked at 0 or 180 deg.
-  4. Optional IR break-beam sensor in the chute: if no pill is seen, the servo
-     wiggles back and forward to clear a jam, then reports an error.
+  2. The MG90S servo has two states: CLOSED (0 deg) and OPEN (90 deg). It sits
+     CLOSED all the time. Once the carousel has stopped on a compartment:
+        wait 0.5 s -> OPEN -> hold 0.5 s -> CLOSED -> wait 0.5 s -> next one
+  3. The carousel NEVER moves unless the servo is CLOSED, and the servo never
+     moves while the carousel is moving (one lock covers both).
+  4. Optional IR break-beam sensor in the chute: if no pill is seen, it opens
+     and closes again (up to RETRIES times), then reports an error.
 
 app.py calls:
     setup(), dispense(compartment, total, count=1), status(), position(total),
@@ -54,19 +52,19 @@ DIR_INVERT = False     # flip if the carousel turns the wrong way
 MAX_SPEED = 500        # full steps per second at the motor (500 = ~2.5 motor turns/s)
 START_SPEED = 120      # full steps per second at the start/end of a move
 RAMP_STEPS = 150       # full steps to speed up / slow down over
-HOLD_AFTER_MOVE = 0.15 # seconds the motor holds before the servo turns
 
-# ---- Servo (MG90S) ----------------------------------------------------------
+# ---- Servo (MG90S): two states only ----------------------------------------
+SERVO_CLOSED = 0           # state 1, where it sits almost all the time
+SERVO_OPEN = 90            # state 2, only for OPEN_TIME at each compartment
+WAIT_BEFORE_OPEN = 0.5     # seconds after the carousel stops
+OPEN_TIME = 0.5            # seconds it stays open
+WAIT_AFTER_CLOSE = 0.5     # seconds after closing before the carousel moves on
 SERVO_MIN_PULSE = 0.0005   # seconds at 0 deg   } adjust if the servo doesn't
-SERVO_MAX_PULSE = 0.0024   # seconds at 180 deg } quite reach 0 or 180
-SERVO_SIDES = (0, 180)     # the two parked angles (blade lined up with travel)
-SERVO_TURN_TIME = 0.9      # seconds for a 180 deg turn (slow = gentle on pills)
-SERVO_SETTLE = 0.25        # seconds to hold at the end before cutting the signal
+SERVO_MAX_PULSE = 0.0024   # seconds at 180 deg } quite reach 0 or 90
 
 # ---- Drop check (only used when BEAM_PIN is set) ----------------------------
 DROP_WAIT = 0.7            # seconds to wait for the pill to reach the sensor
-RETRIES = 2                # jam-clearing wiggles before giving up
-WIGGLE_DEGREES = 60        # how far the servo backs off on a retry
+RETRIES = 2                # extra open/close goes before giving up
 
 # ---- Homing (only used when HOME_PIN is set) --------------------------------
 HOME_ACTIVE_LOW = True     # A3144 hall sensors and most switches pull LOW when triggered
@@ -80,7 +78,8 @@ class DispenseError(Exception):
 
 
 _lock = threading.RLock()
-_state = {"pos": 0, "servo_angle": SERVO_SIDES[0], "home_offset": 0, "moving": False}
+_state = {"pos": 0, "home_offset": 0, "moving": False}
+_servo_open = False
 _sim = True
 _error = None
 _needs_calibration = False
@@ -107,8 +106,6 @@ def _load_state():
                 _state[k] = type(_state[k])(saved[k])
     except (OSError, ValueError, TypeError):
         _needs_calibration = True      # first run: nobody has said where compartment 1 is
-    if _state["servo_angle"] not in SERVO_SIDES:
-        _state["servo_angle"] = SERVO_SIDES[0]
     if _state["moving"]:
         _needs_calibration = True      # power went off mid-move
     _state["pos"] %= STEPS_PER_REV
@@ -171,14 +168,13 @@ def setup():
             _home = DigitalInputDevice(HOME_PIN, pull_up=HOME_ACTIVE_LOW)
         if BUZZER_PIN is not None:
             _buzzer = Buzzer(BUZZER_PIN)
-        # park the servo where we last left it so the blade is lined up
-        _servo.angle = _state["servo_angle"]
+        _servo_close()             # make sure it starts CLOSED (and stays closed while homing)
         time.sleep(0.5)
-        _servo.detach()
         if _home is not None:
             home()
+        _servo.detach()
         print(f"[hardware] ready: carousel {STEPS_PER_REV} steps/rev, "
-              f"servo at {_state['servo_angle']} deg", flush=True)
+              f"servo closed at {SERVO_CLOSED} deg", flush=True)
     except Exception as e:   # noqa: BLE001  (show any GPIO problem in the app instead of crashing)
         _error = f"{e.__class__.__name__}: {e}"
         print(f"[hardware] setup failed: {_error}", flush=True)
@@ -209,8 +205,9 @@ def _move_steps(delta, speed=None):
     """Move the carousel by delta (micro)steps with a speed ramp. + = forward."""
     if delta == 0:
         return
-    if _state["servo_angle"] not in SERVO_SIDES:
-        raise DispenseError("Servo blade isn't parked, carousel won't move")
+    if _servo_open:
+        raise DispenseError("Servo is open, carousel won't move")
+    _servo_close()                             # hold it CLOSED while the carousel turns
     n = abs(delta)
     _state["moving"] = True
     _save_state()
@@ -273,49 +270,45 @@ def home():
 
 
 # ------------------------------------------------------------------ servo
-def _servo_sweep(a, b, duration):
-    if _sim:
-        time.sleep(duration)
-        return
-    n = max(1, int(abs(b - a) / 3))            # ~3 deg per update
-    for i in range(1, n + 1):
-        _servo.angle = a + (b - a) * i / n
-        time.sleep(duration / n)
+def _servo_close():
+    global _servo_open
+    if not _sim:
+        _servo.angle = SERVO_CLOSED
+    _servo_open = False
 
 
-def _turn_servo(check, label):
-    """Flip the blade to the other side, dropping one pill. Returns when parked."""
-    global _beam_count
-    a = _state["servo_angle"]
-    b = SERVO_SIDES[1] if a == SERVO_SIDES[0] else SERVO_SIDES[0]
-    _beam_count = 0
+def _servo_open_close():
+    """CLOSED -> OPEN for OPEN_TIME -> CLOSED. Only ever called with the carousel stopped."""
+    global _servo_open
     try:
-        _servo_sweep(a, b, SERVO_TURN_TIME)
-        _state["servo_angle"] = b
-        _save_state()
-        if not (check and _beam is not None and not _sim):
-            time.sleep(SERVO_SETTLE)
-            return
-        deadline = time.monotonic() + DROP_WAIT
-        while _beam_count == 0 and time.monotonic() < deadline:
-            time.sleep(0.02)
-        tries = 0
-        while _beam_count == 0 and tries < RETRIES:
-            tries += 1
-            back = b + (WIGGLE_DEGREES if b == SERVO_SIDES[0] else -WIGGLE_DEGREES)
-            _servo_sweep(b, back, SERVO_TURN_TIME / 3)
-            _servo_sweep(back, b, SERVO_TURN_TIME / 3)
-            deadline = time.monotonic() + DROP_WAIT
-            while _beam_count == 0 and time.monotonic() < deadline:
-                time.sleep(0.02)
-        time.sleep(SERVO_SETTLE)
-        if _beam_count == 0:
-            raise DispenseError(f"No pill came out of {label}. It may be empty or jammed.")
-    finally:
+        _servo_open = True
         if not _sim:
-            _servo.angle = _state["servo_angle"]   # always finish parked at a side
-            time.sleep(0.15)
-            _servo.detach()                        # no signal = no jitter while idle
+            _servo.angle = SERVO_OPEN
+        time.sleep(OPEN_TIME)
+    finally:
+        _servo_close()                         # always end CLOSED, even after an error
+
+
+def _drop_one(check, label):
+    """One pill: wait, open, close, wait. Servo is CLOSED when this returns."""
+    global _beam_count
+    _beam_count = 0
+    use_beam = check and _beam is not None and not _sim
+    for attempt in range(1 + (RETRIES if use_beam else 0)):
+        time.sleep(WAIT_BEFORE_OPEN)
+        _servo_open_close()
+        time.sleep(WAIT_AFTER_CLOSE)
+        if not use_beam or _beam_count > 0:
+            return
+    raise DispenseError(f"No pill came out of {label}. It may be empty or jammed.")
+
+
+def _servo_idle():
+    """Back to CLOSED and stop the signal, so it can't twitch while idle."""
+    if not _sim and _servo is not None:
+        _servo_close()
+        time.sleep(0.2)
+        _servo.detach()
 
 
 # ------------------------------------------------------------------ public
@@ -328,10 +321,10 @@ def dispense(compartment, total=8, count=1):
             print(f"[hardware] (simulated) {label}: rotate, drop {count}", flush=True)
         try:
             _move_steps(_short_delta(_target_steps(compartment, total)))
-            time.sleep(HOLD_AFTER_MOVE)
             for _ in range(max(1, int(count))):
-                _turn_servo(True, label)
+                _drop_one(True, label)
         finally:
+            _servo_idle()
             _release()
 
 
@@ -341,6 +334,7 @@ def goto(compartment, total=8):
         try:
             _move_steps(_short_delta(_target_steps(compartment, total)))
         finally:
+            _servo_idle()
             _release()
 
 
@@ -351,6 +345,7 @@ def jog(degrees):
         try:
             _move_steps(round(degrees * STEPS_PER_REV / 360), START_SPEED * 2)
         finally:
+            _servo_idle()
             _release()
 
 
@@ -366,10 +361,13 @@ def set_compartment1_here():
 
 
 def test_drop():
-    """Flip the servo once where the carousel is now (drops a pill if one is there)."""
+    """Open and close the servo once where the carousel is now (drops a pill if one is there)."""
     _check_ready()
     with _lock:
-        _turn_servo(False, "the test")
+        try:
+            _drop_one(False, "the test")
+        finally:
+            _servo_idle()
 
 
 def position(total=8):

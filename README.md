@@ -53,12 +53,13 @@ Esc toggles full screen, Ctrl+Q quits.
 ## How a dose is dispensed
 1. The stepper turns the carousel (10T -> 22T idler -> 180T ring = 18:1) the short way round
    until the pill's compartment is over the dispense station.
-2. The servo flips 180° (0° -> 180°, next time 180° -> 0°). Its blade turns that pod's
-   metering disc, so one pocket passes over the drop hole and one pill falls.
-3. The blade ends lined up with the carousel's travel, so the carousel can move on.
-   The carousel never moves unless the servo is parked at 0° or 180°.
-4. With an IR break-beam in the chute (`BEAM_PIN`), a missed drop is retried twice with a
-   wiggle, then the app shows "No pill came out of compartment N" and logs an error.
+2. The servo has two states: **closed** (0°, where it sits almost all the time) and
+   **open** (90°). Once the carousel has stopped: wait 0.5 s, open, hold 0.5 s, close,
+   wait 0.5 s, then the carousel moves on to the next compartment.
+3. The carousel never moves unless the servo is closed, and the servo never moves while
+   the carousel is turning. When idle the servo signal is switched off so it can't twitch.
+4. With an IR break-beam in the chute (`BEAM_PIN`), a missed drop is retried twice (open and
+   close again), then the app shows "No pill came out of compartment N" and logs an error.
 
 ## Wiring (BCM numbers, change at the top of `hardware.py`)
 | Part | Pin | Pi physical pin |
@@ -81,9 +82,9 @@ For quieter running wire MS2 to 3.3V and set `MICROSTEPS = 4`.
 1. Set the A4988 current limit low first (about 0.4–0.6 A).
 2. Settings > Dispenser > **Calibrate**: nudge the carousel until compartment 1 is over the
    chute, tap **Set as compartment 1**. Use **Go** to check the other compartments line up.
-3. **Test drop** flips the servo once where the carousel is.
+3. **Test drop** opens and closes the servo once where the carousel is.
 4. If the carousel turns the wrong way, set `DIR_INVERT = True`. If the servo doesn't quite
-   reach 0°/180°, adjust `SERVO_MIN_PULSE` / `SERVO_MAX_PULSE`.
+   reach 0°/90°, adjust `SERVO_MIN_PULSE` / `SERVO_MAX_PULSE`.
 5. **Test all** runs every compartment once (this drops a pill from each!).
 
 Without a home sensor, recalibrate if the carousel is turned by hand. The app asks you to
