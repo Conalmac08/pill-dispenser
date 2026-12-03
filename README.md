@@ -57,7 +57,8 @@ Esc toggles full screen, Ctrl+Q quits.
    **open** (90°). Once the carousel has stopped: wait 0.5 s, open, hold 0.5 s, close,
    wait 0.5 s, then the carousel moves on to the next compartment.
 3. The carousel never moves unless the servo is closed, and the servo never moves while
-   the carousel is turning. When idle the servo signal is switched off so it can't twitch.
+   the carousel is turning. The servo signal is switched off while the stepper turns and
+   when idle, so it can't jitter.
 4. With an IR break-beam in the chute (`BEAM_PIN`), a missed drop is retried twice (open and
    close again), then the app shows "No pill came out of compartment N" and logs an error.
 

@@ -9,7 +9,9 @@ How one dose works (one pill from one compartment):
      CLOSED all the time. Once the carousel has stopped on a compartment:
         wait 0.5 s -> OPEN -> hold 0.5 s -> CLOSED -> wait 0.5 s -> next one
   3. The carousel NEVER moves unless the servo is CLOSED, and the servo never
-     moves while the carousel is moving (one lock covers both).
+     moves while the carousel is moving (one lock covers both). The servo
+     signal is switched OFF while the stepper runs: the Pi makes servo pulses
+     in software, and the stepper loop throws their timing off (= jitter).
   4. Optional IR break-beam sensor in the chute: if no pill is seen, it opens
      and closes again (up to RETRIES times), then reports an error.
 
@@ -59,8 +61,9 @@ SERVO_OPEN = 90            # state 2, only for OPEN_TIME at each compartment
 WAIT_BEFORE_OPEN = 0.5     # seconds after the carousel stops
 OPEN_TIME = 0.5            # seconds it stays open
 WAIT_AFTER_CLOSE = 0.5     # seconds after closing before the carousel moves on
-SERVO_MIN_PULSE = 0.0005   # seconds at 0 deg   } adjust if the servo doesn't
-SERVO_MAX_PULSE = 0.0024   # seconds at 180 deg } quite reach 0 or 90
+SERVO_RANGE = 270          # it's a 270 deg servo
+SERVO_MIN_PULSE = 0.0005   # seconds at 0 deg   } standard for 270 deg servos.
+SERVO_MAX_PULSE = 0.0025   # seconds at 270 deg } Adjust if 0/90 aren't quite right
 
 # ---- Drop check (only used when BEAM_PIN is set) ----------------------------
 DROP_WAIT = 0.7            # seconds to wait for the pill to reach the sensor
@@ -158,7 +161,7 @@ def setup():
         if ENABLE_PIN is not None:
             # active_high=False: on() pulls EN low = driver on
             _enable = DigitalOutputDevice(ENABLE_PIN, active_high=False, initial_value=False)
-        _servo = AngularServo(SERVO_PIN, initial_angle=None, min_angle=0, max_angle=180,
+        _servo = AngularServo(SERVO_PIN, initial_angle=None, min_angle=0, max_angle=SERVO_RANGE,
                               min_pulse_width=SERVO_MIN_PULSE, max_pulse_width=SERVO_MAX_PULSE)
         if BEAM_PIN is not None:
             # receiver output is open-collector: LOW when the beam is broken
@@ -168,11 +171,11 @@ def setup():
             _home = DigitalInputDevice(HOME_PIN, pull_up=HOME_ACTIVE_LOW)
         if BUZZER_PIN is not None:
             _buzzer = Buzzer(BUZZER_PIN)
-        _servo_close()             # make sure it starts CLOSED (and stays closed while homing)
+        _servo_close()             # make sure it starts CLOSED
         time.sleep(0.5)
+        _servo.detach()
         if _home is not None:
             home()
-        _servo.detach()
         print(f"[hardware] ready: carousel {STEPS_PER_REV} steps/rev, "
               f"servo closed at {SERVO_CLOSED} deg", flush=True)
     except Exception as e:   # noqa: BLE001  (show any GPIO problem in the app instead of crashing)
@@ -207,7 +210,7 @@ def _move_steps(delta, speed=None):
         return
     if _servo_open:
         raise DispenseError("Servo is open, carousel won't move")
-    _servo_close()                             # hold it CLOSED while the carousel turns
+    _servo_off()   # no servo signal at all while the stepper runs (stops jitter)
     n = abs(delta)
     _state["moving"] = True
     _save_state()
@@ -270,6 +273,12 @@ def home():
 
 
 # ------------------------------------------------------------------ servo
+def _servo_off():
+    """Stop the servo signal. With no pulses it holds still where it is (closed)."""
+    if not _sim and _servo is not None:
+        _servo.detach()
+
+
 def _servo_close():
     global _servo_open
     if not _sim:
@@ -308,7 +317,7 @@ def _servo_idle():
     if not _sim and _servo is not None:
         _servo_close()
         time.sleep(0.2)
-        _servo.detach()
+        _servo_off()
 
 
 # ------------------------------------------------------------------ public
