@@ -9,6 +9,7 @@ Full-screen touchscreen app for the rotating pill dispenser (LC Technology 2027)
 - `install.sh` – one-time setup (packages, autostart, auto-login, no screen blanking)
 - `updater.py` – checks GitHub for new code every minute
 - `pi-setup.sh` – one-time: links the Pi's app folder to this GitHub repo
+- `enable-hw-pwm.sh` – one-time: servo pulses from the Pi 5's PWM hardware (stops jitter)
 - `data/` – created on first run
   - `config.json` – settings + weekly schedule
   - `history.csv` – every dose: taken / missed / extra / error (opens in Excel)
@@ -78,6 +79,16 @@ Esc toggles full screen, Ctrl+Q quits.
 
 All grounds must be joined. MS1/MS2/MS3 not connected = full step (`MICROSTEPS = 1`).
 For quieter running wire MS2 to 3.3V and set `MICROSTEPS = 4`.
+
+## Steady servo (do this once)
+The Pi makes servo pulses in software unless told otherwise, and those go wrong whenever
+the Pi is busy: jitter, or the servo suddenly swinging to its ends. Switch on hardware PWM:
+```
+bash ~/pill-dispenser/enable-hw-pwm.sh
+sudo reboot
+```
+`data/app.log` then says `servo closed at 0 deg (hardware PWM)`. If it says
+`software pulses`, hardware PWM isn't on yet.
 
 ## First run with motors
 1. Set the A4988 current limit low first (about 0.4–0.6 A).

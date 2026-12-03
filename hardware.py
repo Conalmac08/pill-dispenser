@@ -73,6 +73,16 @@ RETRIES = 2                # extra open/close goes before giving up
 HOME_ACTIVE_LOW = True     # A3144 hall sensors and most switches pull LOW when triggered
 HOME_SPEED = 150           # full steps per second while searching
 
+# ---- Servo signal source ----------------------------------------------------
+# Software pulses (gpiozero) get thrown off whenever the Pi is busy, which makes the
+# servo jitter or swing to its ends. The Pi 5 can make the pulses in hardware on
+# GPIO18 instead, rock steady. Turn that on once with:  bash enable-hw-pwm.sh
+# The app uses hardware PWM automatically when it's there, software otherwise.
+USE_HARDWARE_PWM = True
+RP1_PWM0 = "1f00098000.pwm"   # the Pi 5's PWM block that GPIO18 belongs to
+HW_PWM_CHANNEL = {12: 0, 13: 1, 18: 2, 19: 3}
+PWM_ROOT = "/sys/class/pwm"
+
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "hardware.json")
 
 
@@ -88,6 +98,63 @@ _error = None
 _needs_calibration = False
 _beam_count = 0
 _step = _dir = _enable = _servo = _buzzer = _beam = _home = None
+_servo_kind = "none"
+
+
+class _HardwareServo:
+    """Servo pulses from the Pi 5's PWM hardware via /sys/class/pwm.
+    Same .angle / .detach() / .close() as gpiozero's AngularServo."""
+
+    def __init__(self, pin):
+        chip = None
+        for name in sorted(os.listdir(PWM_ROOT)) if os.path.isdir(PWM_ROOT) else []:
+            if RP1_PWM0 in os.path.realpath(f"{PWM_ROOT}/{name}/device"):
+                chip = f"{PWM_ROOT}/{name}"
+        if chip is None or pin not in HW_PWM_CHANNEL:
+            raise RuntimeError("hardware PWM not enabled (run enable-hw-pwm.sh)")
+        self.ch = HW_PWM_CHANNEL[pin]
+        self.chip = chip
+        self.dir = f"{chip}/pwm{self.ch}"
+        if not os.path.isdir(self.dir):
+            self._w(f"{chip}/export", self.ch)
+        for _ in range(50):                    # the files take a moment to appear/get permissions
+            if os.access(f"{self.dir}/duty_cycle", os.W_OK):
+                break
+            time.sleep(0.05)
+        os.system(f"pinctrl set {pin} a3 >/dev/null 2>&1")   # make sure the pin is on PWM
+        self._w("enable", 0)
+        self._w("duty_cycle", 0)
+        self._w("period", 20_000_000)          # 50 Hz
+        self._w("enable", 1)                   # duty 0 = pin held LOW, servo idle
+        self._angle = None
+
+    def _w(self, f, v):
+        path = f if f.startswith("/") else f"{self.dir}/{f}"
+        with open(path, "w") as fh:
+            fh.write(str(int(v)))
+
+    @property
+    def angle(self):
+        return self._angle
+
+    @angle.setter
+    def angle(self, a):
+        a = max(0, min(SERVO_RANGE, a))
+        pulse = SERVO_MIN_PULSE + (SERVO_MAX_PULSE - SERVO_MIN_PULSE) * a / SERVO_RANGE
+        self._w("duty_cycle", round(pulse * 1e9))
+        self._angle = a
+
+    def detach(self):
+        self._w("duty_cycle", 0)               # no pulses, pin stays driven LOW (not floating)
+        self._angle = None
+
+    def close(self):
+        try:
+            self.detach()
+            self._w("enable", 0)
+            self._w(f"{self.chip}/unexport", self.ch)
+        except OSError:
+            pass
 
 
 # ------------------------------------------------------------------ helpers
@@ -148,7 +215,7 @@ def _short_delta(target):
 # ------------------------------------------------------------------ setup
 def setup():
     """Called once when the app starts. Never raises: problems show up in status()."""
-    global _sim, _error, _step, _dir, _enable, _servo, _buzzer, _beam, _home
+    global _sim, _error, _step, _dir, _enable, _servo, _buzzer, _beam, _home, _servo_kind
     _load_state()
     _sim = SIMULATE if SIMULATE is not None else not _on_pi()
     if _sim:
@@ -161,8 +228,17 @@ def setup():
         if ENABLE_PIN is not None:
             # active_high=False: on() pulls EN low = driver on
             _enable = DigitalOutputDevice(ENABLE_PIN, active_high=False, initial_value=False)
-        _servo = AngularServo(SERVO_PIN, initial_angle=None, min_angle=0, max_angle=SERVO_RANGE,
-                              min_pulse_width=SERVO_MIN_PULSE, max_pulse_width=SERVO_MAX_PULSE)
+        _servo = None
+        if USE_HARDWARE_PWM:
+            try:
+                _servo = _HardwareServo(SERVO_PIN)
+                _servo_kind = "hardware PWM"
+            except Exception as e:   # noqa: BLE001
+                print(f"[hardware] servo: {e}; using software pulses", flush=True)
+        if _servo is None:
+            _servo = AngularServo(SERVO_PIN, initial_angle=None, min_angle=0, max_angle=SERVO_RANGE,
+                                  min_pulse_width=SERVO_MIN_PULSE, max_pulse_width=SERVO_MAX_PULSE)
+            _servo_kind = "software pulses"
         if BEAM_PIN is not None:
             # receiver output is open-collector: LOW when the beam is broken
             _beam = DigitalInputDevice(BEAM_PIN, pull_up=True, bounce_time=0.005)
@@ -177,7 +253,7 @@ def setup():
         if _home is not None:
             home()
         print(f"[hardware] ready: carousel {STEPS_PER_REV} steps/rev, "
-              f"servo closed at {SERVO_CLOSED} deg", flush=True)
+              f"servo closed at {SERVO_CLOSED} deg ({_servo_kind})", flush=True)
     except Exception as e:   # noqa: BLE001  (show any GPIO problem in the app instead of crashing)
         _error = f"{e.__class__.__name__}: {e}"
         print(f"[hardware] setup failed: {_error}", flush=True)
@@ -190,6 +266,7 @@ def status():
         "needs_calibration": _needs_calibration and _home is None,
         "has_beam": BEAM_PIN is not None,
         "has_home": HOME_PIN is not None,
+        "servo": _servo_kind,
     }
 
 
